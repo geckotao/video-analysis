@@ -1,5 +1,5 @@
 # app.py
-# update 2026-12-11 
+# update 2026-12-15 
 import sys
 import os
 import cv2
@@ -171,7 +171,8 @@ def read_first_frame(path, max_try=200):
         if cap.isOpened():
             for _ in range(max_try):
                 ret, frame = cap.read()
-                if ret and frame is not None and is_valid_frame(frame):
+                #if ret and frame is not None and is_valid_frame(frame):
+                if ret and frame is not None: 
                     return frame, 'OpenCV'
                 if not cap.grab(): break
     finally:
@@ -1128,10 +1129,10 @@ class MainWindow(QMainWindow):
                                     
                                     if not preheat_done:
                                         if frame_idx <= preheat_target: continue
-                                        if is_valid_frame(arr):
-                                            preheat_done = True
-                                            self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
-                                        else: continue
+                                        #if is_valid_frame(arr):  取消画面损坏判断
+                                        preheat_done = True
+                                        self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
+                                        #else: continue
                                     
                                     if (frame_idx - 1) % skip_frames == 0:
                                         self.current_frame = frame_idx
@@ -1175,10 +1176,10 @@ class MainWindow(QMainWindow):
                                 frame_idx += 1
                                 
                                 if not preheat_done:
-                                    if is_valid_frame(frame):
-                                        preheat_done = True
-                                        self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
-                                    else: continue
+                                    #if is_valid_frame(frame):取消损坏视频的花屏帧会被拦截
+                                    preheat_done = True
+                                    self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
+                                    #else: continue
                                 
                                 if (frame_idx - 1) % skip_frames == 0:
                                     self.current_frame = frame_idx
