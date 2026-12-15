@@ -51,6 +51,17 @@ TIMELINE_MARGIN = 20
 TIMELINE_TRACK_HEIGHT = 4
 TIMELINE_THUMB_RADIUS = 8
 
+def get_resource_path(filename):
+    """兼容 Nuitka onefile 和开发环境的资源路径获取"""
+    if "__compiled__" in globals() or getattr(sys, 'frozen', False):
+        # 打包后，onefile 会将数据文件解压到 sys.executable 所在的临时目录
+        base_path = os.path.dirname(sys.executable)
+    else:
+        # 开发环境，使用当前脚本所在目录
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, filename)
+
+
 #==================== PyAV 精确视频读取器 ====================
 def get_thread_type(stream):
     try:
@@ -409,7 +420,10 @@ class TimelineWidget(QWidget):
 class VideoPlayer(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowIcon(QIcon("viewer.ico"))
+        icon_path = get_resource_path("viewer.ico")
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+
         self.setWindowTitle("目标检测结果查看工具 V3.0")
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
         
