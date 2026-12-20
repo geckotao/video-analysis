@@ -90,8 +90,8 @@ batch_size (批量推理帧数)
 【作 用】 设定GPU/CPU一次性并行处理的图像帧数。
 【原 理】 批量推理（Batching）能最大化利用GPU的并行计算单元，显著提高吞吐量。但Batch Size越大，同一时刻占用的显存（VRAM）就越多。如果超出显存限制，会导致 CUDA Out of Memory (OOM) 崩溃。
 【建 议】
-NVIDIA显卡 8GB及以上：推荐 4 或 8。
-NVIDIA显卡 4GB左右：推荐 2。
+NVIDIA显卡 8GB及以上：推荐 16（inference_size=640）。
+NVIDIA显卡 4GB左右：推荐 8（inference_size=640）。
 纯CPU推理 / 显存不足：必须设为 1。
 
 目标移动判定参数
