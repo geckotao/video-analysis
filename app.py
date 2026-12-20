@@ -1,5 +1,5 @@
 # app.py
-# update 2026-12-15 
+# update 2026-12-20
 import sys
 import os
 import cv2
@@ -83,13 +83,32 @@ ULTRALYTICS_AVAILABLE: Optional[bool] = None
 
 # ================= PyAV 工具函数 =================
 def is_valid_frame(arr):
-    if arr is None or arr.size == 0: return False
-    if float(arr.std()) <= 5.0: return False
+    """
+    判断帧是否有效（过滤花屏/灰屏/黑屏，同时兼容红外黑白画面）
+    """
+    if arr is None or arr.size == 0: 
+        return False
+    # 计算整体标准差（衡量画面细节丰富度）
+    std_val = float(arr.std())
+    # 1. 纯黑/纯白/无信号：标准差极低，直接丢弃
+    if std_val <= 5.0: 
+        return False
+    # 2. 画面有丰富细节（红外画面、正常彩色画面都满足）
+    #    红外画面虽然三通道相等，但有丰富的边缘和纹理，标准差通常 > 18
+    if std_val >= 18.0:
+        return True  # 直接放行，无论是彩色还是红外
+    # 3. 标准差在 5~18 之间，可能是花屏，也可能是极其单调的场景
+    #    此时才启用"三通道+亮度"的二次判断
     if arr.ndim == 3 and arr.shape[2] == 3:
-        r_mean, g_mean, b_mean = arr[:,:,0].mean(), arr[:,:,1].mean(), arr[:,:,2].mean()
-        if abs(r_mean - g_mean) < 2.0 and abs(g_mean - b_mean) < 2.0:
-            if 80 < r_mean < 180:
-                return False
+        r_mean = float(arr[:,:,0].mean())
+        g_mean = float(arr[:,:,1].mean())
+        b_mean = float(arr[:,:,2].mean())
+        # 花屏的典型特征：三通道几乎相等 + 中等亮度 + 细节较少
+        if (abs(r_mean - g_mean) < 3.0 and 
+            abs(g_mean - b_mean) < 3.0 and 
+            90 < r_mean < 170):
+            return False  # ❌ 判定为花屏灰帧
+    
     return True
 
 def safe_to_bgr(frame):
@@ -135,7 +154,7 @@ def get_thread_type(stream):
         pass
     return "AUTO"
 
-def read_first_frame(path, max_try=200):
+def read_first_frame(path, max_try=5000):
     if PYAV_AVAILABLE:
         c = None
         try:
@@ -171,13 +190,13 @@ def read_first_frame(path, max_try=200):
         if cap.isOpened():
             for _ in range(max_try):
                 ret, frame = cap.read()
-                #if ret and frame is not None and is_valid_frame(frame):
-                if ret and frame is not None: 
+                # 加入 is_valid_frame 过滤花屏/灰帧
+                if ret and frame is not None and is_valid_frame(frame):
                     return frame, 'OpenCV'
                 if not cap.grab(): break
     finally:
         cap.release()
-    return None, None
+        return None, 'None'
 
 # --- 工具函数 ---
 def get_base_path():
@@ -324,12 +343,9 @@ class ROIDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._resize_timer.start(100)
-        # 取消之前的定时器
-        if self._resize_timer is not None:
+        if hasattr(self, '_resize_timer'):
             self._resize_timer.stop()
-        # 创建新的定时器，100ms 后执行
-        self._resize_timer = QTimer()
+        self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self.update_display)
         self._resize_timer.start(100)
@@ -383,7 +399,8 @@ class MainWindow(QMainWindow):
         self._current_file_idx = -1
         self._processing_finished_normally = False
         self._generated_screenshot_paths: List[str] = []
-
+        self._stats_lock = threading.Lock()
+        self._paths_lock = threading.Lock()
         self.stats = {'fps': 0.0, 'total_targets': 0, 'targets_by_class': {}, 'gpu_mem': 'N/A'}
         self._progress_current = 0
         self._progress_total = 1
@@ -396,7 +413,7 @@ class MainWindow(QMainWindow):
         self._nvml_error_logged = False  
         self.torch = None
         self.force_cpu_mode = False
-
+        self._current_run_id = 0 
         self._preview_queue = queue.Queue(maxsize=10)
         self.save_queue = queue.Queue(maxsize=100)
         self.save_thread = threading.Thread(target=self._save_worker, daemon=True)
@@ -493,6 +510,7 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(6)
         right_layout.setContentsMargins(8, 8, 8, 8)
         self.right_layout = right_layout
+        self._view_results_button = None 
         self._setup_right_status(right_layout)
         self._setup_right_log(right_layout)
         self._setup_right_preview(right_layout)
@@ -700,7 +718,7 @@ class MainWindow(QMainWindow):
         if not config_path.exists():
             config['Settings'] = {
                 'model_path': DEFAULT_MODEL_PATH, 'nms_iou_threshold': str(DEFAULT_NMS_IOU_THRESHOLD),
-                'inference_size': str(DEFAULT_INFERENCE_SIZE), 'batch_size': str(DEFAULT_BATCH_SIZE),
+                'inference_size': str(DEFAULT_INFERENCE_SIZE), 'batch_size': str(DEFAULT_BATCH_SIZE),'movement_iou_threshold': str(DEFAULT_MOVEMENT_IOU_THRESHOLD),
                 'movement_relative_threshold': str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD), 'movement_consecutive_frames': str(DEFAULT_MOVEMENT_CONSECUTIVE_FRAMES),
                 'movement_stable_seconds': str(DEFAULT_MOVEMENT_STABLE_SECONDS), 'track_iou_threshold': str(DEFAULT_TRACK_IOU_THRESHOLD)
             }
@@ -866,10 +884,15 @@ class MainWindow(QMainWindow):
             self.preview_timer.start(100)
 
     def _update_preview_display(self):
-
         if not self._preview_active: return
         try:
-            item = self._preview_queue.get_nowait()
+            item = None
+            while True:
+                try:
+                    item = self._preview_queue.get_nowait()
+                except queue.Empty:
+                    break
+            if item is None: return
             if isinstance(item, tuple) and len(item) == 3:
                 frame, frame_idx, annotate_info = item
                 if frame is not None:
@@ -954,7 +977,16 @@ class MainWindow(QMainWindow):
             self.log_message(f"[ROI 安全防护] 检查点 ({x:.1f},{y:.1f}) 时出错：{e}")
             return True
 
-    def _match_tracks(self, current_boxes, prev_tracks):
+    def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
+        current_time = time.time()
+
+        expired_tids = [
+            tid for tid, data in prev_tracks.items() 
+            if current_time - data['time'] > self.MOVEMENT_STABLE_SECONDS
+        ]
+        for tid in expired_tids:
+            del prev_tracks[tid]
+
         assigned_tracks = set()
         results = []
         for box in current_boxes:
@@ -963,12 +995,15 @@ class MainWindow(QMainWindow):
                 if tid in assigned_tracks: continue
                 iou = self._box_iou_simple(box, data['box'])
                 if iou > best_iou: best_iou = iou; best_tid = tid
+                
             if best_iou >= self.TRACK_IOU_THRESHOLD and best_tid is not None:
                 assigned_tracks.add(best_tid)
+                prev_tracks[best_tid]['time'] = current_time 
                 results.append((box, best_tid, False))
             else:
-                new_tid = f"track_{time.time()}_{len(results)}"
+                new_tid = f"track_f{current_frame_idx}_{len(results)}"
                 results.append((box, new_tid, True))
+                
         return results
 
     def _is_target_moving_enhanced(self, track_id, current_box, current_time, prev_tracks) -> bool:
@@ -1026,11 +1061,15 @@ class MainWindow(QMainWindow):
         self._auto_adjust_batch_size()
         self.paused = False; self.stopped = False
         self._processing_finished_normally = False
-        self._generated_screenshot_paths.clear()
+        self._current_run_id += 1
+        current_run_id = self._current_run_id
+        with self._paths_lock:
+            self._generated_screenshot_paths.clear()
+
         self.button_state_signal.emit(False, True, True)
         self.log_message("开始处理...")
         threading.Thread(target=self.process_videos, args=(
-            self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf
+            self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf, current_run_id
         ), daemon=True).start()
 
     def pause_processing(self):
@@ -1051,12 +1090,12 @@ class MainWindow(QMainWindow):
                 except: break
             self.button_state_signal.emit(True, False, False)
 
-    def process_videos(self, file_paths, save_folder, selected_classes, skip_frames, only_moving, annotate_objects, confidence_threshold):
+    def process_videos(self, file_paths, save_folder, selected_classes, skip_frames, only_moving, annotate_objects, confidence_threshold, current_run_id):
         try:
             total_files = len(file_paths)
             self._total_files = total_files
             for file_idx, file_path in enumerate(file_paths):
-                if self.stopped: break
+                if self.stopped or current_run_id != self._current_run_id: break
                 self._processing_file_index = file_idx
                 self.current_frame = 0
                 
@@ -1089,9 +1128,12 @@ class MainWindow(QMainWindow):
                     first_frame, _ = read_first_frame(file_path)
                     if first_frame is not None:
                         video_info['orig_h'], video_info['orig_w'] = first_frame.shape[:2]
+                        self.log_message(f"[Info] 通过首帧获取视频分辨率: {video_info['orig_w']}x{video_info['orig_h']}")
                     else:
-                        self.log_message(f"[Error] 完全无法获取视频信息，跳过: {file_path}")
-                        continue
+                        # 强制 Fallback 到 1080P，保证损坏视频流能被继续解码处理
+                        self.log_message(f"[Warning] 首帧损坏无法读取，将尝试强制解码后续帧: {file_path}")
+                        video_info['orig_w'] = 1920
+                        video_info['orig_h'] = 1080
                 
                 self.total_frames = video_info['total_frames']
                 self._progress_total = video_info['total_frames'] if video_info['total_frames'] > 0 else 1
@@ -1109,6 +1151,42 @@ class MainWindow(QMainWindow):
                                 self.log_message(f"[ReadThread] 启动 PyAV 解码: {os.path.basename(file_path)}")
                                 container = av.open(file_path)
                                 stream = container.streams.video[0]
+                                # ==================================================================
+                                try:
+                                    # 1. 获取封装格式
+                                    fmt_name = getattr(container.format, 'name', 'Unknown')
+                                    # 2. 获取时长 (PyAV 中 duration 单位通常为微秒)
+                                    duration_us = getattr(container, 'duration', 0) or 0
+                                    duration_sec = duration_us / 1000000.0
+                                    duration_str = f"{int(duration_sec // 60)}m {int(duration_sec % 60)}s" if duration_sec > 0 else "Unknown"
+                                    # 3. 获取视频编码、分辨率
+                                    codec_name = stream.codec_context.name if stream.codec_context else "Unknown"
+                                    width = stream.codec_context.width if stream.codec_context else 0
+                                    height = stream.codec_context.height if stream.codec_context else 0
+                                    resolution = f"{width}x{height}" if width and height else "Unknown"
+                                    # 4. 获取帧率与总帧数
+                                    fps = float(stream.average_rate) if stream.average_rate else (float(stream.guessed_rate) if stream.guessed_rate else 0.0)
+                                    total_frames = stream.frames if stream.frames else 0
+                                    # 如果直接获取的总帧数为 0，尝试通过时长和帧率估算
+                                    if total_frames <= 0:
+                                        try:
+                                            if stream.duration and stream.time_base:
+                                                stream_duration_sec = float(stream.duration * stream.time_base)
+                                                total_frames = int(stream_duration_sec * fps)
+                                            elif duration_sec > 0:
+                                                total_frames = int(duration_sec * fps)
+                                        except Exception:
+                                            pass
+                                    # 格式化总帧数显示，避免显示生硬的 0
+                                    total_frames_str = f"{total_frames}" if total_frames > 0 else "未知(动态解码)"
+                                    # 拼接并输出日志
+                                    video_info_str = (f"格式: {fmt_name} | 时长: {duration_str} | 编码: {codec_name} | "
+                                                    f"分辨率: {resolution} | 帧率: {fps:.2f} fps | 总帧数: {total_frames_str}")
+                                    self.log_message(f"[ReadThread] 视频信息 -> {video_info_str}")
+                                except Exception as info_err:
+                                    self.log_message(f"[ReadThread] 获取视频元信息失败: {info_err}")
+                                # ==================================================================
+
                                 stream.thread_type = get_thread_type(stream)
                                 
                                 is_hevc = False
@@ -1120,7 +1198,7 @@ class MainWindow(QMainWindow):
                                 preheat_target = 15 if is_hevc else 0
                                 
                                 for f in pyav_frames(container, stream):
-                                    if self.stopped: break
+                                    if self.stopped or current_run_id != self._current_run_id: break
                                     while self.paused and not self.stopped: time.sleep(0.01)
                                     
                                     frame_idx += 1
@@ -1129,16 +1207,20 @@ class MainWindow(QMainWindow):
                                     
                                     if not preheat_done:
                                         if frame_idx <= preheat_target: continue
-                                        #if is_valid_frame(arr):  取消画面损坏判断
+                                       
                                         preheat_done = True
                                         self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
-                                        #else: continue
+                                       
                                     
                                     if (frame_idx - 1) % skip_frames == 0:
                                         self.current_frame = frame_idx
-                                        try:
-                                            frame_queue.put((arr.copy(), frame_idx), timeout=0.5)
-                                        except queue.Full: pass
+                                        if self.stopped or current_run_id != self._current_run_id: break
+                                        while not self.stopped and current_run_id == self._current_run_id:
+                                            try:
+                                                frame_queue.put((arr.copy(), frame_idx), timeout=0.5)
+                                                break
+                                            except queue.Full:
+                                                continue 
                                 
                                 container.close()
                                 used_backend = "PyAV"
@@ -1160,32 +1242,36 @@ class MainWindow(QMainWindow):
                             fail_count = 0
                             while cap.isOpened() and not self.stopped:
                                 while self.paused and not self.stopped: time.sleep(0.01)
-                                if self.stopped: break
-                                
+                                if self.stopped or current_run_id != self._current_run_id: break
                                 ret = cap.grab()
                                 if not ret:
                                     fail_count += 1
-                                    if fail_count > 200: break
+                                    if fail_count % 500 == 0:
+                                        self.log_message(f"[ReadThread-OpenCV] 已连续 {fail_count} 次 grab 失败，继续尝试...")
                                     continue
-                                
                                 ret, frame = cap.retrieve()
                                 if not ret or frame is None:
+                                    fail_count += 1
+                                    if fail_count % 500 == 0:
+                                        self.log_message(f"[ReadThread-OpenCV] 已连续 {fail_count} 次 retrieve 失败，继续尝试...")
                                     continue
-                                
-                                fail_count = 0
+                                fail_count = 0  # 遇到好帧，重置
                                 frame_idx += 1
                                 
                                 if not preheat_done:
-                                    #if is_valid_frame(frame):取消损坏视频的花屏帧会被拦截
+                                    
                                     preheat_done = True
                                     self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
-                                    #else: continue
+                                   
                                 
                                 if (frame_idx - 1) % skip_frames == 0:
                                     self.current_frame = frame_idx
-                                    try:
-                                        frame_queue.put((frame.copy(), frame_idx), timeout=0.5)
-                                    except queue.Full: pass
+                                    if self.stopped or current_run_id != self._current_run_id:break
+                                    while not self.stopped and current_run_id == self._current_run_id:
+                                        try:
+                                            frame_queue.put((frame.copy(), frame_idx), timeout=0.5)
+                                            break
+                                        except queue.Full: continue
                             cap.release()
                             used_backend = "OpenCV"
                             self.log_message(f"[ReadThread] OpenCV 结束，共 {frame_idx} 帧")
@@ -1206,7 +1292,11 @@ class MainWindow(QMainWindow):
                 last_inference_time = time.time()
                 
                 while True:
-                    if self.stopped: break
+                    if self.stopped or current_run_id != self._current_run_id: break
+
+                    while self.paused and not self.stopped:
+                        time.sleep(0.05) 
+
                     try:
                         item = frame_queue.get(timeout=2)
                         if item is None: break
@@ -1230,7 +1320,8 @@ class MainWindow(QMainWindow):
                         )
                         current_time = time.time()
                         if current_time > last_inference_time:
-                            self.stats['fps'] = len(batch_frame_counts) / (current_time - last_inference_time)
+                            with self._stats_lock:
+                                self.stats['fps'] = len(batch_frame_counts) / (current_time - last_inference_time)
                             last_inference_time = current_time
                         batch_original_frames.clear()
                         batch_frame_counts.clear()
@@ -1249,46 +1340,96 @@ class MainWindow(QMainWindow):
             self.log_message(f"处理出错：{e}\n{traceback.format_exc()}")
             self.update_status(f"错误：{str(e)}")
         finally:
-            self.button_state_signal.emit(True, False, False)
-            if self.stopped:
-                self.update_status("处理已停止"); self.log_message("处理已停止")
-            else:
-                self._processing_finished_normally = True
-                self.update_status("所有文件处理完成！")
+
+            if current_run_id == self._current_run_id:
+                self.button_state_signal.emit(True, False, False)
                 task_file = self._generate_task_summary_file()
-                self.processing_finished_signal.emit(task_file if task_file else "")
+
+                if self.stopped:
+                    self.update_status("处理已停止"); self.log_message("处理已停止")
+                else:
+                    self._processing_finished_normally = True
+                    self.update_status("所有文件处理完成！")
+
+                if task_file:
+                    self.processing_finished_signal.emit(task_file)
+                else: self.processing_finished_signal.emit("")
+                 
             if hasattr(self, 'torch') and self.torch.cuda.is_available():
                 self.torch.cuda.empty_cache()
+
 
     def _run_batch_inference_optimized(self, batch_original_frames, batch_frame_counts, selected_classes, only_moving, annotate_objects, confidence_threshold, orig_w, orig_h, save_folder, file_path, prev_tracks):
         try:
             device = 'cuda' if (hasattr(self, 'torch') and self.torch.cuda.is_available() and not self.force_cpu_mode) else 'cpu'
-            results_list = self.model(batch_original_frames, conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device)
+            batch_original_frames = [np.ascontiguousarray(f) for f in batch_original_frames]
+            results_list = self.model(
+                batch_original_frames, 
+                conf=confidence_threshold, 
+                iou=self.NMS_IOU_THRESHOLD, 
+                verbose=False, 
+                device=device, 
+                workers=0, 
+                stream=False 
+            )
+            for idx, results in enumerate(results_list):
+                self._process_single_result(
+                    batch_original_frames[idx], batch_frame_counts[idx], results, 
+                    selected_classes, only_moving, annotate_objects, 
+                    save_folder, file_path, prev_tracks
+                )
+        except RuntimeError as batch_err:
+            err_msg = str(batch_err).lower()
+            if "gpu is lost" in err_msg or "driver shutting down" in err_msg or "cuda" in err_msg or "illegal memory" in err_msg:
+                self.log_message(f"[致命错误] 检测到 GPU 硬件掉线/崩溃: {batch_err}")
+                self.log_message("🚨 正在紧急切换至 CPU 模式以完成剩余视频...")
+                self.force_cpu_mode = True 
+                device = 'cpu'
+                try: self.torch.cuda.empty_cache()
+                except: pass
+                try:
+                    results_list = self.model(
+                        batch_original_frames, conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, 
+                        verbose=False, device='cpu', workers=0, stream=False
+                    )
+                    for idx, results in enumerate(results_list):
+                        self._process_single_result(batch_original_frames[idx], batch_frame_counts[idx], results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
+                    return
+                except Exception as cpu_err:
+                    self.log_message(f"[Error] CPU 紧急接管也失败: {cpu_err}")
+                    return
+            self.log_message(f"[Warning] 批量推理失败，降级到单帧处理: {batch_err}")
+            for idx, frame in enumerate(batch_original_frames):
+                frame_count = batch_frame_counts[idx]
+                try:
+                    frame_cont = np.ascontiguousarray(frame)
+                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device, workers=0)[0]
+                    self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
+                except Exception as single_err:
+                    self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
         except Exception as batch_err:
             self.log_message(f"[Warning] 批量推理失败，降级到单帧处理: {batch_err}")
             for idx, frame in enumerate(batch_original_frames):
                 frame_count = batch_frame_counts[idx]
                 try:
-                    results = self.model([frame], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device)[0]
+                    frame_cont = np.ascontiguousarray(frame)
+                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device, workers=0)[0]
                     self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
                 except Exception as single_err:
                     self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
-            return
-        
-        for idx, results in enumerate(results_list):
-            frame = batch_original_frames[idx]
-            frame_count = batch_frame_counts[idx]
-            self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
-    
+
     def _process_single_result(self, frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks):
         """提取单帧处理逻辑"""
         current_time = time.time()
         if not (results and len(results.boxes) > 0):
             if self._preview_active:
                 try:
-                    if self._preview_queue.full(): self._preview_queue.get_nowait()
-                    self._preview_queue.put_nowait((frame.copy(), frame_count, []))
-                except queue.Full: pass
+                    if self._preview_queue.full():
+                        try: self._preview_queue.get_nowait()
+                        except queue.Empty: pass
+                    self._preview_queue.put_nowait((frame.copy(), frame_count, [])) 
+                except queue.Full: 
+                    pass
             return
         
         boxes = results.boxes.xyxy.cpu().numpy()
@@ -1314,7 +1455,7 @@ class MainWindow(QMainWindow):
             return
         kept = filtered
         current_boxes = [d[0] for d in kept]
-        matched_results = self._match_tracks(current_boxes, prev_tracks)
+        matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count)
         
         preview_annotate_info = []
         targets_to_save = []
@@ -1323,8 +1464,16 @@ class MainWindow(QMainWindow):
             x1, y1, x2, y2 = box.astype(int)
             class_name = COCO_CLASSES[cls_id]
             class_display = COCO_CLASS_MAPPING.get(class_name, class_name)
+
             should_save = True
-            if only_moving: should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], current_time, prev_tracks)
+            if only_moving:
+                should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], current_time, prev_tracks)
+            else:
+                if track_id in prev_tracks:
+                    prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
+                    prev_tracks[track_id]['time'] = current_time
+                    prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
+
             if should_save:
                 targets_to_save.append((x1, y1, x2, y2, class_display, score))
                 preview_annotate_info.append((x1, y1, x2, y2, class_display, float(score)))
@@ -1350,9 +1499,11 @@ class MainWindow(QMainWindow):
                 save_path = os.path.join(save_folder, filename)
                 try:
                     self.save_queue.put_nowait((image_to_save, save_path))
-                    self.stats['total_targets'] += 1
-                    self.stats['targets_by_class'][class_display] = self.stats['targets_by_class'].get(class_display, 0) + 1
-                    self._generated_screenshot_paths.append(os.path.abspath(save_path))
+                    with self._stats_lock:
+                        self.stats['total_targets'] += 1
+                        self.stats['targets_by_class'][class_display] = self.stats['targets_by_class'].get(class_display, 0) + 1
+                    with self._paths_lock:
+                        self._generated_screenshot_paths.append(os.path.abspath(save_path))
                 except queue.Full: pass
         
         if self._preview_active:
@@ -1401,7 +1552,9 @@ class MainWindow(QMainWindow):
     def _generate_task_summary_file(self) -> str:
         if not self._generated_screenshot_paths:
             self.log_message("无截图生成，跳过任务记录文件创建。"); return ""
-        unique_paths = list(dict.fromkeys(self._generated_screenshot_paths))
+        with self._paths_lock:
+            paths = list(self._generated_screenshot_paths)
+        unique_paths = list(dict.fromkeys(paths))
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         task_filename = f"任务_{timestamp}.txt"
         task_filepath = os.path.join(self.save_folder, task_filename)
@@ -1427,10 +1580,8 @@ class MainWindow(QMainWindow):
         self.save_queue.put(None)
         
         # 等待保存线程完成，最多等待 5 秒
-        import time
-        start_time = time.time()
-        while not self.save_queue.empty() and (time.time() - start_time) < 5.0:
-            time.sleep(0.1)
+        if hasattr(self, 'save_thread') and self.save_thread.is_alive():
+            self.save_thread.join(timeout=5.0)
 
         if PYNVML_AVAILABLE:
             try:
