@@ -701,15 +701,30 @@ class MainWindow(QMainWindow):
     def launch_result_viewer(self, task_file_path: str):
         try:
             base_dir = get_base_path()
-            viewer_exe = base_dir / VIEWER_EXE_NAME
-            if not viewer_exe.exists():
-                self.log_message(f"错误：viewer.exe 不存在于 {viewer_exe}")
-                QMessageBox.critical(self, "错误", f"未找到 viewer.exe，请确保它与主程序在同一目录！")
-                return
-            subprocess.Popen([str(viewer_exe), "--task", task_file_path])
-            self.log_message(f"已启动 viewer.exe，加载任务文件：{task_file_path}")
+            
+            if getattr(sys, 'frozen', False):
+                viewer_exe = base_dir / VIEWER_EXE_NAME
+                if not viewer_exe.exists():
+                    self.log_message(f"错误：viewer.exe 不存在于 {viewer_exe}")
+                    QMessageBox.critical(self, "错误", f"未找到 viewer.exe，请确保它与主程序在同一目录！")
+                    return
+                # 直接调用编译好的 exe
+                cmd = [str(viewer_exe), "--task", task_file_path]
+                self.log_message(f"已启动 viewer.exe (编译模式)，加载任务文件：{task_file_path}")
+                
+            else:
+                # ================= 调试模式=================
+                viewer_py = base_dir / "View_results.py"
+                if not viewer_py.exists():
+                    self.log_message(f"错误：View_results.py 不存在于 {viewer_py}")
+                    QMessageBox.critical(self, "错误", f"未找到 View_results.py，请确保它与 app.py 在同一目录！")
+                    return
+                cmd = [sys.executable, str(viewer_py), "--task", task_file_path]
+                self.log_message(f"已启动 View_results.py (调试模式)，加载任务文件：{task_file_path}")
+
+            subprocess.Popen(cmd)
         except Exception as e:
-            self.log_message(f"启动 viewer.exe 失败：{e}")
+            self.log_message(f"启动结果查看器失败：{e}")
             QMessageBox.critical(self, "错误", f"无法启动结果查看器：\n{str(e)}")
 
     def load_configuration(self):
@@ -835,7 +850,8 @@ class MainWindow(QMainWindow):
 
     def select_video(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择视频文件", "",
-            "Video Files (*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm *.mpeg *.mpg *.m1v *.m2v *.vob *.ts *.m2ts *.mts *.ps)")
+            "Video Files (*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm *.mpeg *.mpg *.m1v *.m2v *.vob *.ts *.m2ts *.mts *.ps);;所有文件 (*.*)"
+        )
         if paths:
             self.file_paths = list(paths)
             display = ", ".join(paths[:2]) + f", ... (+{len(paths) - 2})" if len(paths) > 3 else ", ".join(paths)
