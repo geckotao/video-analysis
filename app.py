@@ -1,5 +1,5 @@
 # app.py
-# update 2026-12-20
+# update 2026-12-22
 import sys
 import os
 import cv2
@@ -196,11 +196,10 @@ def read_first_frame(path, max_try=5000):
                 if not cap.grab(): break
     finally:
         cap.release()
-        return None, 'None'
+    return None, 'None'
 
 # --- 工具函数 ---
 def get_base_path():
-    # 兼容 PyInstaller (sys.frozen) 和 Nuitka (__compiled__)
     is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
     if is_compiled:
         return Path(sys.executable).parent
@@ -703,11 +702,9 @@ class MainWindow(QMainWindow):
     def launch_result_viewer(self, task_file_path: str):
         try:
             base_dir = get_base_path()
-            # 统一判断是否为编译模式（兼容 PyInstaller 和 Nuitka）
             is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
             
             if is_compiled:
-                # ================= 编译模式 (打包后的 exe) =================
                 viewer_exe = base_dir / VIEWER_EXE_NAME
                 if not viewer_exe.exists():
                     self.log_message(f"错误：{VIEWER_EXE_NAME} 不存在于 {viewer_exe}")
@@ -719,18 +716,14 @@ class MainWindow(QMainWindow):
                 self.log_message(f"已启动 {VIEWER_EXE_NAME} (编译模式)，加载任务文件：{task_file_path}")
                 
             else:
-                # ================= 调试模式 (直接运行 .py 脚本) =================
                 viewer_py = base_dir / "View_results.py"
                 if not viewer_py.exists():
                     self.log_message(f"错误：View_results.py 不存在于 {viewer_py}")
                     QMessageBox.critical(self, "错误", f"未找到 View_results.py，请确保它与 app.py 在同一目录！")
                     return
-                
-                # 使用当前环境的 Python 解释器来运行 View_results.py
                 cmd = [sys.executable, str(viewer_py), "--task", task_file_path]
                 self.log_message(f"已启动 View_results.py (调试模式)，加载任务文件：{task_file_path}")
-            
-            # 启动子进程
+
             subprocess.Popen(cmd)
             
         except Exception as e:
@@ -926,7 +919,7 @@ class MainWindow(QMainWindow):
                     frame_copy = frame.copy()
                     if self.roi is not None:
                         cv2.polylines(frame_copy, [self.roi], isClosed=True, color=(0, 255, 0), thickness=2)
-                    # 解包增加 is_saved，并根据它决定边框和文字背景颜色
+
                     for (x1, y1, x2, y2, class_display, score, is_saved) in annotate_info:
                         color = (0, 0, 255) if is_saved else (150, 150, 150)
                         cv2.rectangle(frame_copy, (x1, y1), (x2, y2), color, 2)
@@ -1008,15 +1001,11 @@ class MainWindow(QMainWindow):
             return True
 
     def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-        current_time = time.time()
-
-        expired_tids = [
-            tid for tid, data in prev_tracks.items() 
-            if current_time - data['time'] > self.MOVEMENT_STABLE_SECONDS
-        ]
-        for tid in expired_tids:
+        MAX_FRAME_GAP = 125 
+        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
+        for tid in expired_tids: 
             del prev_tracks[tid]
-
+            
         assigned_tracks = set()
         results = []
         for box in current_boxes:
@@ -1028,44 +1017,33 @@ class MainWindow(QMainWindow):
                 
             if best_iou >= self.TRACK_IOU_THRESHOLD and best_tid is not None:
                 assigned_tracks.add(best_tid)
-                prev_tracks[best_tid]['time'] = current_time 
                 results.append((box, best_tid, False))
             else:
                 new_tid = f"track_f{current_frame_idx}_{len(results)}"
                 results.append((box, new_tid, True))
-                
         return results
 
-    def _is_target_moving_enhanced(self, track_id, current_box, current_time, prev_tracks) -> bool:
+
+    def _is_target_moving_enhanced(self, track_id, current_box, current_frame_idx, prev_tracks) -> bool:
         prev_data = prev_tracks.get(track_id)
         if prev_data is None:
-            prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': 1}
-            return True  # 
+            return True 
         
         prev_box = prev_data['box']
-        prev_time = prev_data['time']
-        frame_count = prev_data.get('frame_count', 0) + 1
-        time_diff = current_time - prev_time
+        prev_frame = prev_data.get('frame', current_frame_idx)
+        frame_diff = current_frame_idx - prev_frame
+        if frame_diff <= 0:
+            return False 
         
-        if time_diff <= 0:
-            prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': frame_count}
-            return False
-        
-        # 计算位移
+        # 计算中心点相对位移
         cx1, cy1 = (prev_box[0] + prev_box[2]) / 2, (prev_box[1] + prev_box[3]) / 2
         cx2, cy2 = (current_box[0] + current_box[2]) / 2, (current_box[1] + current_box[3]) / 2
         dx, dy = abs(cx2 - cx1), abs(cy2 - cy1)
-        
         w_avg = ((current_box[2] - current_box[0]) + (prev_box[2] - prev_box[0])) / 2 + 1e-6
         h_avg = ((current_box[3] - current_box[1]) + (prev_box[3] - prev_box[1])) / 2 + 1e-6
-        
-        # 相对位移
         rel_dx, rel_dy = dx / w_avg, dy / h_avg
         
-        # 判断是否移动
         moved = rel_dx > self.MOVEMENT_RELATIVE_THRESHOLD or rel_dy > self.MOVEMENT_RELATIVE_THRESHOLD
-        
-        prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': frame_count}
         return moved
 
     def start_processing(self):
@@ -1495,14 +1473,30 @@ class MainWindow(QMainWindow):
             class_name = COCO_CLASSES[cls_id]
             class_display = COCO_CLASS_MAPPING.get(class_name, class_name)
 
+            track_data = prev_tracks.get(track_id, {})
+            has_been_saved = track_data.get('has_been_saved', False)
+
             should_save = True
-            if only_moving:
-                should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], current_time, prev_tracks)
+
+            if has_been_saved:
+                should_save = False 
+            elif only_moving:
+                # 如果是第一次判定，且勾选了“只对移动目标截图”
+                should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
+
+            if track_id in prev_tracks:
+                prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
+                prev_tracks[track_id]['frame'] = frame_count
+                prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
+                if should_save:
+                    prev_tracks[track_id]['has_been_saved'] = True  # 打上“已截图”的永久标记
             else:
-                if track_id in prev_tracks:
-                    prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
-                    prev_tracks[track_id]['time'] = current_time
-                    prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
+                prev_tracks[track_id] = {
+                    'box': [x1, y1, x2, y2], 
+                    'frame': frame_count, 
+                    'frame_count': 1, 
+                    'has_been_saved': should_save
+                }
 
             preview_annotate_info.append((x1, y1, x2, y2, class_display, float(score), should_save))
             if should_save:
@@ -1528,15 +1522,20 @@ class MainWindow(QMainWindow):
                 safe_class = sanitize_filename(class_display)
                 filename = f"{video_name}_frame{frame_count}_{safe_class}.jpg"
                 save_path = os.path.join(save_folder, filename)
+
                 try:
-                    self.save_queue.put_nowait((image_to_save, save_path))
+                    
+                    self.save_queue.put((image_to_save, save_path), timeout=None)
                     with self._stats_lock:
                         self.stats['total_targets'] += 1
-                        self.stats['targets_by_class'][class_display] = self.stats['targets_by_class'].get(class_display, 0) + 1
+                        self.stats['targets_by_class'][class_display] = self.stats['targets_by_class'].get(class_display, 0) + 1 
                     with self._paths_lock:
                         self._generated_screenshot_paths.append(os.path.abspath(save_path))
-                except queue.Full: pass
-        
+                except Exception as e:
+                    self.log_message(f"[严重错误] 截图入队失败: {e}")
+
+
+
         if self._preview_active:
             try:
                 if self._preview_queue.full(): self._preview_queue.get_nowait()
