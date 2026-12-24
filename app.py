@@ -1001,7 +1001,7 @@ class MainWindow(QMainWindow):
             return True
 
     def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-        MAX_FRAME_GAP = 125 
+        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * 25) #时间转为帧数来判断对批量输入时的目标静止超时判定更准
         expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
         for tid in expired_tids: 
             del prev_tracks[tid]
