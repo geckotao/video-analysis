@@ -1,5 +1,5 @@
 # app.py
-# update 2026-12-22
+# update 2026-12-24
 import sys
 import os
 import cv2
@@ -1001,7 +1001,7 @@ class MainWindow(QMainWindow):
             return True
 
     def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * 25) #时间转为帧数来判断对批量输入时的目标静止超时判定更准
+        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * 25)
         expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
         for tid in expired_tids: 
             del prev_tracks[tid]
@@ -1374,7 +1374,8 @@ class MainWindow(QMainWindow):
             results_list = self.model(
                 batch_original_frames, 
                 conf=confidence_threshold, 
-                iou=self.NMS_IOU_THRESHOLD, 
+                iou=self.NMS_IOU_THRESHOLD,
+                imgsz=self.INFERENCE_SIZE, 
                 verbose=False, 
                 device=device, 
                 workers=0, 
@@ -1397,8 +1398,14 @@ class MainWindow(QMainWindow):
                 except: pass
                 try:
                     results_list = self.model(
-                        batch_original_frames, conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, 
-                        verbose=False, device='cpu', workers=0, stream=False
+                        batch_original_frames, 
+                        conf=confidence_threshold, 
+                        iou=self.NMS_IOU_THRESHOLD, 
+                        imgsz=self.INFERENCE_SIZE,
+                        verbose=False, 
+                        device='cpu',
+                        workers=0, 
+                        stream=False
                     )
                     for idx, results in enumerate(results_list):
                         self._process_single_result(batch_original_frames[idx], batch_frame_counts[idx], results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
@@ -1411,7 +1418,7 @@ class MainWindow(QMainWindow):
                 frame_count = batch_frame_counts[idx]
                 try:
                     frame_cont = np.ascontiguousarray(frame)
-                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device, workers=0)[0]
+                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, imgsz=self.INFERENCE_SIZE, verbose=False, device=device, workers=0)[0]
                     self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
                 except Exception as single_err:
                     self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
@@ -1421,7 +1428,7 @@ class MainWindow(QMainWindow):
                 frame_count = batch_frame_counts[idx]
                 try:
                     frame_cont = np.ascontiguousarray(frame)
-                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, verbose=False, device=device, workers=0)[0]
+                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, imgsz=self.INFERENCE_SIZE, verbose=False, device=device, workers=0)[0]
                     self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
                 except Exception as single_err:
                     self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
