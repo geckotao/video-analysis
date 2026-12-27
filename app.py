@@ -1,5 +1,5 @@
 # app.py
-# update 2026-12-24
+# update 2026-12-27 
 import sys
 import os
 import cv2
@@ -41,11 +41,10 @@ DEFAULT_MODEL_PATH = './models/yolo26x.pt'
 DEFAULT_INFERENCE_SIZE = 640
 DEFAULT_BATCH_SIZE = 8
 DEFAULT_NMS_IOU_THRESHOLD = 0.45
-DEFAULT_MOVEMENT_IOU_THRESHOLD = 0.6
 DEFAULT_MOVEMENT_RELATIVE_THRESHOLD = 0.02
-DEFAULT_MOVEMENT_CONSECUTIVE_FRAMES = 5
 DEFAULT_MOVEMENT_STABLE_SECONDS = 5.0
 DEFAULT_TRACK_IOU_THRESHOLD = 0.3
+DEFAULT_TRACK_DIST_RATIO = 0.5
 CONFIG_FILE_NAME = 'set.ini'
 LOG_DIR_NAME = 'logs'
 LOG_FILE_NAME = 'app_runtime.log'
@@ -83,31 +82,21 @@ ULTRALYTICS_AVAILABLE: Optional[bool] = None
 
 # ================= PyAV 工具函数 =================
 def is_valid_frame(arr):
-    """
-    判断帧是否有效（过滤花屏/灰屏/黑屏，同时兼容红外黑白画面）
-    """
     if arr is None or arr.size == 0: 
         return False
-    # 计算整体标准差（衡量画面细节丰富度）
     std_val = float(arr.std())
-    # 1. 纯黑/纯白/无信号：标准差极低，直接丢弃
     if std_val <= 5.0: 
         return False
-    # 2. 画面有丰富细节（红外画面、正常彩色画面都满足）
-    #    红外画面虽然三通道相等，但有丰富的边缘和纹理，标准差通常 > 18
     if std_val >= 18.0:
-        return True  # 直接放行，无论是彩色还是红外
-    # 3. 标准差在 5~18 之间，可能是花屏，也可能是极其单调的场景
-    #    此时才启用"三通道+亮度"的二次判断
+        return True 
     if arr.ndim == 3 and arr.shape[2] == 3:
         r_mean = float(arr[:,:,0].mean())
         g_mean = float(arr[:,:,1].mean())
         b_mean = float(arr[:,:,2].mean())
-        # 花屏的典型特征：三通道几乎相等 + 中等亮度 + 细节较少
         if (abs(r_mean - g_mean) < 3.0 and 
             abs(g_mean - b_mean) < 3.0 and 
             90 < r_mean < 170):
-            return False  # ❌ 判定为花屏灰帧
+            return False
     
     return True
 
@@ -190,7 +179,6 @@ def read_first_frame(path, max_try=5000):
         if cap.isOpened():
             for _ in range(max_try):
                 ret, frame = cap.read()
-                # 加入 is_valid_frame 过滤花屏/灰帧
                 if ret and frame is not None and is_valid_frame(frame):
                     return frame, 'OpenCV'
                 if not cap.grab(): break
@@ -469,8 +457,7 @@ class MainWindow(QMainWindow):
             self.log_message("程序初始化完成")
         else:
             self.update_status("模型加载失败，请检查配置或重启程序")
-            
-            # 构建详细的错误信息
+
             error_details = []
             if not os.path.exists(self.MODEL_PATH):
                 error_details.append(f"1. 模型文件不存在：{self.MODEL_PATH}")
@@ -488,8 +475,7 @@ class MainWindow(QMainWindow):
                 error_details.append("3. 使用 CPU 模式")
             
             error_msg = "模型加载失败，请检查：\n\n" + "\n".join(error_details)
-            
-            # 在主线程中弹出提示框
+
             QMessageBox.critical(self, "模型加载失败", error_msg)
             self.button_state_signal.emit(False, False, False)
 
@@ -711,7 +697,6 @@ class MainWindow(QMainWindow):
                     QMessageBox.critical(self, "错误", f"未找到 {VIEWER_EXE_NAME}，请确保它与主程序在同一目录！")
                     return
                 
-                # 直接调用编译好的 exe
                 cmd = [str(viewer_exe), "--task", task_file_path]
                 self.log_message(f"已启动 {VIEWER_EXE_NAME} (编译模式)，加载任务文件：{task_file_path}")
                 
@@ -736,9 +721,11 @@ class MainWindow(QMainWindow):
         if not config_path.exists():
             config['Settings'] = {
                 'model_path': DEFAULT_MODEL_PATH, 'nms_iou_threshold': str(DEFAULT_NMS_IOU_THRESHOLD),
-                'inference_size': str(DEFAULT_INFERENCE_SIZE), 'batch_size': str(DEFAULT_BATCH_SIZE),'movement_iou_threshold': str(DEFAULT_MOVEMENT_IOU_THRESHOLD),
-                'movement_relative_threshold': str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD), 'movement_consecutive_frames': str(DEFAULT_MOVEMENT_CONSECUTIVE_FRAMES),
-                'movement_stable_seconds': str(DEFAULT_MOVEMENT_STABLE_SECONDS), 'track_iou_threshold': str(DEFAULT_TRACK_IOU_THRESHOLD)
+                'inference_size': str(DEFAULT_INFERENCE_SIZE), 'batch_size': str(DEFAULT_BATCH_SIZE),
+                'movement_relative_threshold': str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD), 
+                'movement_stable_seconds': str(DEFAULT_MOVEMENT_STABLE_SECONDS),
+                'track_iou_threshold': str(DEFAULT_TRACK_IOU_THRESHOLD),
+                'track_dist_ratio':str(DEFAULT_TRACK_DIST_RATIO)
             }
             try:
                 with open(config_path, 'w', encoding='utf-8') as f: config.write(f)
@@ -756,16 +743,15 @@ class MainWindow(QMainWindow):
         except ValueError: self.INFERENCE_SIZE = DEFAULT_INFERENCE_SIZE
         try: self.BATCH_SIZE = max(1, int(config.get('Settings', 'batch_size', fallback=str(DEFAULT_BATCH_SIZE))))
         except ValueError: self.BATCH_SIZE = DEFAULT_BATCH_SIZE
-        try: self.MOVEMENT_IOU_THRESHOLD = float(config.get('Settings', 'movement_iou_threshold', fallback=str(DEFAULT_MOVEMENT_IOU_THRESHOLD)))
-        except ValueError: self.MOVEMENT_IOU_THRESHOLD = DEFAULT_MOVEMENT_IOU_THRESHOLD
         try: self.MOVEMENT_RELATIVE_THRESHOLD = float(config.get('Settings', 'movement_relative_threshold', fallback=str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD)))
         except ValueError: self.MOVEMENT_RELATIVE_THRESHOLD = DEFAULT_MOVEMENT_RELATIVE_THRESHOLD
-        try: self.MOVEMENT_CONSECUTIVE_FRAMES = int(config.get('Settings', 'movement_consecutive_frames', fallback=str(DEFAULT_MOVEMENT_CONSECUTIVE_FRAMES)))
-        except ValueError: self.MOVEMENT_CONSECUTIVE_FRAMES = DEFAULT_MOVEMENT_CONSECUTIVE_FRAMES
         try: self.MOVEMENT_STABLE_SECONDS = float(config.get('Settings', 'movement_stable_seconds', fallback=str(DEFAULT_MOVEMENT_STABLE_SECONDS)))
         except ValueError: self.MOVEMENT_STABLE_SECONDS = DEFAULT_MOVEMENT_STABLE_SECONDS
         try: self.TRACK_IOU_THRESHOLD = float(config.get('Settings', 'track_iou_threshold', fallback=str(DEFAULT_TRACK_IOU_THRESHOLD)))
         except ValueError: self.TRACK_IOU_THRESHOLD = DEFAULT_TRACK_IOU_THRESHOLD
+        try: self.TRACK_DIST_RATIO = float(config.get('Settings', 'track_dist_ratio', fallback=str(DEFAULT_TRACK_DIST_RATIO)))
+        except ValueError: self.TRACK_DIST_RATIO = DEFAULT_TRACK_DIST_RATIO
+
         self.log_message(f"配置文件读取成功")
         return True
 
@@ -784,65 +770,50 @@ class MainWindow(QMainWindow):
         
         if not ULTRALYTICS_AVAILABLE: 
             return False
-        
+
         self.force_cpu_mode = False
+
         if self.torch.cuda.is_available():
             try:
                 major, minor = self.torch.cuda.get_device_capability(0)
                 gpu_name = self.torch.cuda.get_device_name(0)
                 total_vram_gb = self.torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-                self.log_message(f"GPU 型号：{gpu_name} | GPU 显存：{total_vram_gb:.1f} GB | Compute Capability: {major}.{minor}")
+                self.log_message(f"GPU 型号：{gpu_name} | 显存：{total_vram_gb:.1f} GB | 算力：{major}.{minor}")
+                
                 if major < 5:
-                    self.log_message(f"GPU 架构太低，不支持程序编译 CUDA 版本（{self.torch.version.cuda}）")
+                    self.log_message(f"GPU 架构过低，强制使用 CPU")
                     self.force_cpu_mode = True
                 else:
-                    try:
-                        _ = self.torch.tensor([1.0], device='cuda')
-                        self.log_message(f"GPU 初始化成功 | 程序编译 CUDA 版本：{self.torch.version.cuda}")
-                        if PYNVML_AVAILABLE and not self._nvml_initialized:
-                            try:
-                                pynvml.nvmlInit()
-                                self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                                self._nvml_initialized = True
-                                self.log_message("GPU 显存监控已启用")
-                            except Exception as e: 
-                                self.log_message(f"GPU 显存监控初始化失败：{e}")
-                    except Exception as e:
-                        self.log_message(f"CUDA 初始化失败：{e}，回退 CPU")
-                        self.force_cpu_mode = True
+                    self.log_message(f"CUDA 环境检测正常，将使用 GPU 模式 | 编译版本：{self.torch.version.cuda}")
+                    
+                    if PYNVML_AVAILABLE and not self._nvml_initialized:
+                        try:
+                            pynvml.nvmlInit()
+                            self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                            self._nvml_initialized = True
+                            self.log_message("GPU 显存监控已启用")
+                        except Exception as e: 
+                            self.log_message(f"GPU 监控初始化失败：{e}")
             except Exception as e:
-                self.log_message(f"GPU 检测异常：{e}，回退 CPU")
+                self.log_message(f"CUDA 初始化失败：{e}，彻底回退 CPU 模式")
                 self.force_cpu_mode = True
         else:
-            self.log_message(f"未检测到支持 CUDA{self.torch.version.cuda} 显卡，使用 CPU 模式")
+            self.log_message(f"未检测到 CUDA 显卡，使用 CPU 模式")
             self.force_cpu_mode = True
-        
+
         try:
             if not os.path.exists(self.MODEL_PATH): 
                 self.log_message(f"模型文件不存在：{self.MODEL_PATH}")
                 return False
             
             from ultralytics import YOLO
-            device = 'cuda' if (self.torch.cuda.is_available() and not self.force_cpu_mode) else 'cpu'
+            device = 'cpu' if self.force_cpu_mode else 'cuda'
             self.model = YOLO(self.MODEL_PATH)
-            self.log_message(f"模型【{self.MODEL_PATH}】加载成功 | 运行设备：{device.upper()}")
+            self.log_message(f"模型【{os.path.basename(self.MODEL_PATH)}】加载成功 | 运行设备：{device.upper()}")
             return True
         except Exception as e:
-            error_msg = str(e).lower()
-            if "illegal memory access" in error_msg or "invalid device function" in error_msg:
-                self.log_message(f"GPU 架构不兼容（禁用 CUDA）: {e}")
-                try:
-                    self.force_cpu_mode = True
-                    from ultralytics import YOLO
-                    self.model = YOLO(self.MODEL_PATH)
-                    self.log_message("紧急回退到 CPU 模式")
-                    return True
-                except Exception as e2:
-                    self.log_message(f"CPU 模式加载失败：{e2}")
-                    return False
-            else:
-                self.log_message(f"模型加载失败：{e}")
-                return False
+            self.log_message(f"模型加载失败：{e}")
+            return False
 
     def _auto_adjust_batch_size(self):
         if not hasattr(self, 'torch') or not self.torch.cuda.is_available() or self.force_cpu_mode:
@@ -1000,48 +971,92 @@ class MainWindow(QMainWindow):
             self.log_message(f"[ROI 安全防护] 检查点 ({x:.1f},{y:.1f}) 时出错：{e}")
             return True
 
-    def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * 25)
-        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
+    def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx, video_fps, skip_frames):
+        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * video_fps) + 10
+        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('last_frame', 0) > MAX_FRAME_GAP]
         for tid in expired_tids: 
             del prev_tracks[tid]
             
-        assigned_tracks = set()
-        results = []
-        for box in current_boxes:
+        assigned_tids = set()
+        iou_matches = {}
+
+        for i, box in enumerate(current_boxes):
             best_iou = 0; best_tid = None
             for tid, data in prev_tracks.items():
-                if tid in assigned_tracks: continue
+                if tid in assigned_tids: continue
                 iou = self._box_iou_simple(box, data['box'])
-                if iou > best_iou: best_iou = iou; best_tid = tid
-                
+                if iou > best_iou:
+                    best_iou = iou
+                    best_tid = tid
             if best_iou >= self.TRACK_IOU_THRESHOLD and best_tid is not None:
-                assigned_tracks.add(best_tid)
-                results.append((box, best_tid, False))
+                iou_matches[i] = (best_tid, best_iou)
+                assigned_tids.add(best_tid)
+
+        for i, box in enumerate(current_boxes):
+            if i in iou_matches: continue 
+            
+            cx_curr = (box[0] + box[2]) / 2
+            cy_curr = (box[1] + box[3]) / 2
+            
+            best_dist = float('inf')
+            best_tid = None
+
+            w = box[2] - box[0]
+            h = box[3] - box[1]
+            diag = (w**2 + h**2)**0.5
+
+            max_allowed_dist = max(diag * skip_frames * self.TRACK_DIST_RATIO, 50.0)
+            
+            for tid, data in prev_tracks.items():
+                if tid in assigned_tids: continue
+                
+                hist_box = data['box']
+                cx_hist = (hist_box[0] + hist_box[2]) / 2
+                cy_hist = (hist_box[1] + hist_box[3]) / 2
+
+                dist = ((cx_curr - cx_hist)**2 + (cy_curr - cy_hist)**2)**0.5
+                
+                if dist < max_allowed_dist and dist < best_dist:
+                    best_dist = dist
+                    best_tid = tid
+                    
+            if best_tid is not None:
+                iou_matches[i] = (best_tid, 0.0)
+                assigned_tids.add(best_tid)
+
+        results = []
+        for i, box in enumerate(current_boxes):
+            if i in iou_matches:
+                tid, _ = iou_matches[i]
+                results.append((box, tid, False))
             else:
                 new_tid = f"track_f{current_frame_idx}_{len(results)}"
                 results.append((box, new_tid, True))
+                
         return results
-
 
     def _is_target_moving_enhanced(self, track_id, current_box, current_frame_idx, prev_tracks) -> bool:
         prev_data = prev_tracks.get(track_id)
         if prev_data is None:
             return True 
+            
+        last_cx = prev_data.get('last_cx')
+        last_cy = prev_data.get('last_cy')
+        last_frame = prev_data.get('last_frame', current_frame_idx)
         
-        prev_box = prev_data['box']
-        prev_frame = prev_data.get('frame', current_frame_idx)
-        frame_diff = current_frame_idx - prev_frame
+        if last_cx is None or last_cy is None:
+            return True
+            
+        frame_diff = current_frame_idx - last_frame
         if frame_diff <= 0:
             return False 
-        
-        # 计算中心点相对位移
-        cx1, cy1 = (prev_box[0] + prev_box[2]) / 2, (prev_box[1] + prev_box[3]) / 2
+            
         cx2, cy2 = (current_box[0] + current_box[2]) / 2, (current_box[1] + current_box[3]) / 2
-        dx, dy = abs(cx2 - cx1), abs(cy2 - cy1)
-        w_avg = ((current_box[2] - current_box[0]) + (prev_box[2] - prev_box[0])) / 2 + 1e-6
-        h_avg = ((current_box[3] - current_box[1]) + (prev_box[3] - prev_box[1])) / 2 + 1e-6
-        rel_dx, rel_dy = dx / w_avg, dy / h_avg
+        dx, dy = abs(cx2 - last_cx), abs(cy2 - last_cy)
+        
+        w = (current_box[2] - current_box[0]) + 1e-6
+        h = (current_box[3] - current_box[1]) + 1e-6
+        rel_dx, rel_dy = dx / w, dy / h
         
         moved = rel_dx > self.MOVEMENT_RELATIVE_THRESHOLD or rel_dy > self.MOVEMENT_RELATIVE_THRESHOLD
         return moved
@@ -1108,7 +1123,7 @@ class MainWindow(QMainWindow):
                 self.current_frame = 0
                 
                 video_info = {'total_frames': 0, 'orig_w': 0, 'orig_h': 0}
-                
+                video_fps = 25.0 
                 if PYAV_AVAILABLE:
                     try:
                         c = av.open(file_path)
@@ -1116,6 +1131,15 @@ class MainWindow(QMainWindow):
                         video_info['orig_w'] = int(st.codec_context.width or 0)
                         video_info['orig_h'] = int(st.codec_context.height or 0)
                         video_info['total_frames'] = int(st.frames or 0)
+
+                        try:
+                            if st.average_rate:
+                                video_fps = float(st.average_rate)
+                            elif st.guessed_rate:
+                                video_fps = float(st.guessed_rate)
+                        except Exception:
+                            pass
+
                         if video_info['total_frames'] <= 0 and c.duration:
                             fps = float(st.average_rate or st.guessed_rate or 25.0)
                             video_info['total_frames'] = int((c.duration / 1000000) * fps)
@@ -1130,6 +1154,11 @@ class MainWindow(QMainWindow):
                         video_info['orig_h'] = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
                         if video_info['total_frames'] <= 0:
                             video_info['total_frames'] = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT))
+
+                        fps_cv = cap_probe.get(cv2.CAP_PROP_FPS)
+                        if fps_cv > 0:
+                            video_fps = float(fps_cv)
+
                     cap_probe.release()
                 
                 if video_info['orig_w'] == 0 or video_info['orig_h'] == 0:
@@ -1138,7 +1167,6 @@ class MainWindow(QMainWindow):
                         video_info['orig_h'], video_info['orig_w'] = first_frame.shape[:2]
                         self.log_message(f"[Info] 通过首帧获取视频分辨率: {video_info['orig_w']}x{video_info['orig_h']}")
                     else:
-                        # 强制 Fallback 到 1080P，保证损坏视频流能被继续解码处理
                         self.log_message(f"[Warning] 首帧损坏无法读取，将尝试强制解码后续帧: {file_path}")
                         video_info['orig_w'] = 1920
                         video_info['orig_h'] = 1080
@@ -1159,23 +1187,17 @@ class MainWindow(QMainWindow):
                                 self.log_message(f"[ReadThread] 启动 PyAV 解码: {os.path.basename(file_path)}")
                                 container = av.open(file_path)
                                 stream = container.streams.video[0]
-                                # ==================================================================
                                 try:
-                                    # 1. 获取封装格式
                                     fmt_name = getattr(container.format, 'name', 'Unknown')
-                                    # 2. 获取时长 (PyAV 中 duration 单位通常为微秒)
                                     duration_us = getattr(container, 'duration', 0) or 0
                                     duration_sec = duration_us / 1000000.0
                                     duration_str = f"{int(duration_sec // 60)}m {int(duration_sec % 60)}s" if duration_sec > 0 else "Unknown"
-                                    # 3. 获取视频编码、分辨率
                                     codec_name = stream.codec_context.name if stream.codec_context else "Unknown"
                                     width = stream.codec_context.width if stream.codec_context else 0
                                     height = stream.codec_context.height if stream.codec_context else 0
                                     resolution = f"{width}x{height}" if width and height else "Unknown"
-                                    # 4. 获取帧率与总帧数
                                     fps = float(stream.average_rate) if stream.average_rate else (float(stream.guessed_rate) if stream.guessed_rate else 0.0)
                                     total_frames = stream.frames if stream.frames else 0
-                                    # 如果直接获取的总帧数为 0，尝试通过时长和帧率估算
                                     if total_frames <= 0:
                                         try:
                                             if stream.duration and stream.time_base:
@@ -1185,15 +1207,12 @@ class MainWindow(QMainWindow):
                                                 total_frames = int(duration_sec * fps)
                                         except Exception:
                                             pass
-                                    # 格式化总帧数显示，避免显示生硬的 0
                                     total_frames_str = f"{total_frames}" if total_frames > 0 else "未知(动态解码)"
-                                    # 拼接并输出日志
                                     video_info_str = (f"格式: {fmt_name} | 时长: {duration_str} | 编码: {codec_name} | "
                                                     f"分辨率: {resolution} | 帧率: {fps:.2f} fps | 总帧数: {total_frames_str}")
                                     self.log_message(f"[ReadThread] 视频信息 -> {video_info_str}")
                                 except Exception as info_err:
                                     self.log_message(f"[ReadThread] 获取视频元信息失败: {info_err}")
-                                # ==================================================================
 
                                 stream.thread_type = get_thread_type(stream)
                                 
@@ -1263,7 +1282,7 @@ class MainWindow(QMainWindow):
                                     if fail_count % 500 == 0:
                                         self.log_message(f"[ReadThread-OpenCV] 已连续 {fail_count} 次 retrieve 失败，继续尝试...")
                                     continue
-                                fail_count = 0  # 遇到好帧，重置
+                                fail_count = 0
                                 frame_idx += 1
                                 
                                 if not preheat_done:
@@ -1324,7 +1343,7 @@ class MainWindow(QMainWindow):
                             batch_original_frames, batch_frame_counts,
                             selected_classes, only_moving, annotate_objects,
                             confidence_threshold, video_info['orig_w'], video_info['orig_h'],
-                            save_folder, file_path, prev_tracks
+                            save_folder, file_path, prev_tracks, video_fps, skip_frames 
                         )
                         current_time = time.time()
                         if current_time > last_inference_time:
@@ -1339,7 +1358,7 @@ class MainWindow(QMainWindow):
                         batch_original_frames, batch_frame_counts,
                         selected_classes, only_moving, annotate_objects,
                         confidence_threshold, video_info['orig_w'], video_info['orig_h'],
-                        save_folder, file_path, prev_tracks
+                        save_folder, file_path, prev_tracks, video_fps, skip_frames 
                     )
                 
                 reader_thread.join(timeout=5)
@@ -1362,14 +1381,12 @@ class MainWindow(QMainWindow):
                 if task_file:
                     self.processing_finished_signal.emit(task_file)
                 else: self.processing_finished_signal.emit("")
-                 
-            if hasattr(self, 'torch') and self.torch.cuda.is_available():
-                self.torch.cuda.empty_cache()
 
 
-    def _run_batch_inference_optimized(self, batch_original_frames, batch_frame_counts, selected_classes, only_moving, annotate_objects, confidence_threshold, orig_w, orig_h, save_folder, file_path, prev_tracks):
+    def _run_batch_inference_optimized(self, batch_original_frames, batch_frame_counts, selected_classes, only_moving, annotate_objects, confidence_threshold, orig_w, orig_h, save_folder, file_path, prev_tracks, video_fps, skip_frames):
+        device = 'cpu' if self.force_cpu_mode else 'cuda'
+        
         try:
-            device = 'cuda' if (hasattr(self, 'torch') and self.torch.cuda.is_available() and not self.force_cpu_mode) else 'cpu'
             batch_original_frames = [np.ascontiguousarray(f) for f in batch_original_frames]
             results_list = self.model(
                 batch_original_frames, 
@@ -1385,43 +1402,8 @@ class MainWindow(QMainWindow):
                 self._process_single_result(
                     batch_original_frames[idx], batch_frame_counts[idx], results, 
                     selected_classes, only_moving, annotate_objects, 
-                    save_folder, file_path, prev_tracks
+                    save_folder, file_path, prev_tracks, video_fps, skip_frames 
                 )
-        except RuntimeError as batch_err:
-            err_msg = str(batch_err).lower()
-            if "gpu is lost" in err_msg or "driver shutting down" in err_msg or "cuda" in err_msg or "illegal memory" in err_msg:
-                self.log_message(f"[致命错误] 检测到 GPU 硬件掉线/崩溃: {batch_err}")
-                self.log_message("🚨 正在紧急切换至 CPU 模式以完成剩余视频...")
-                self.force_cpu_mode = True 
-                device = 'cpu'
-                try: self.torch.cuda.empty_cache()
-                except: pass
-                try:
-                    results_list = self.model(
-                        batch_original_frames, 
-                        conf=confidence_threshold, 
-                        iou=self.NMS_IOU_THRESHOLD, 
-                        imgsz=self.INFERENCE_SIZE,
-                        verbose=False, 
-                        device='cpu',
-                        workers=0, 
-                        stream=False
-                    )
-                    for idx, results in enumerate(results_list):
-                        self._process_single_result(batch_original_frames[idx], batch_frame_counts[idx], results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
-                    return
-                except Exception as cpu_err:
-                    self.log_message(f"[Error] CPU 紧急接管也失败: {cpu_err}")
-                    return
-            self.log_message(f"[Warning] 批量推理失败，降级到单帧处理: {batch_err}")
-            for idx, frame in enumerate(batch_original_frames):
-                frame_count = batch_frame_counts[idx]
-                try:
-                    frame_cont = np.ascontiguousarray(frame)
-                    results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, imgsz=self.INFERENCE_SIZE, verbose=False, device=device, workers=0)[0]
-                    self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
-                except Exception as single_err:
-                    self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
         except Exception as batch_err:
             self.log_message(f"[Warning] 批量推理失败，降级到单帧处理: {batch_err}")
             for idx, frame in enumerate(batch_original_frames):
@@ -1429,12 +1411,11 @@ class MainWindow(QMainWindow):
                 try:
                     frame_cont = np.ascontiguousarray(frame)
                     results = self.model([frame_cont], conf=confidence_threshold, iou=self.NMS_IOU_THRESHOLD, imgsz=self.INFERENCE_SIZE, verbose=False, device=device, workers=0)[0]
-                    self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks)
+                    self._process_single_result(frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks, video_fps, skip_frames)
                 except Exception as single_err:
-                    self.log_message(f"[Error] 单帧推理也失败 (frame {frame_count}): {single_err}")
+                    self.log_message(f"[Error] 单帧推理失败 (frame {frame_count}): {single_err}")
 
-    def _process_single_result(self, frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks):
-        """提取单帧处理逻辑"""
+    def _process_single_result(self, frame, frame_count, results, selected_classes, only_moving, annotate_objects, save_folder, file_path, prev_tracks, video_fps, skip_frames):
         current_time = time.time()
         if not (results and len(results.boxes) > 0):
             if self._preview_active:
@@ -1470,40 +1451,75 @@ class MainWindow(QMainWindow):
             return
         kept = filtered
         current_boxes = [d[0] for d in kept]
-        matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count)
+        matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count, video_fps, skip_frames)
         
         preview_annotate_info = []
         targets_to_save = []
+        
         for i, (box, track_id, is_new) in enumerate(matched_results):
             _, score, cls_id = kept[i]
             x1, y1, x2, y2 = box.astype(int)
+            cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             class_name = COCO_CLASSES[cls_id]
             class_display = COCO_CLASS_MAPPING.get(class_name, class_name)
 
-            track_data = prev_tracks.get(track_id, {})
-            has_been_saved = track_data.get('has_been_saved', False)
-
-            should_save = True
-
-            if has_been_saved:
-                should_save = False 
-            elif only_moving:
-                # 如果是第一次判定，且勾选了“只对移动目标截图”
-                should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
-
-            if track_id in prev_tracks:
-                prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
-                prev_tracks[track_id]['frame'] = frame_count
-                prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
-                if should_save:
-                    prev_tracks[track_id]['has_been_saved'] = True  # 打上“已截图”的永久标记
-            else:
+            if track_id not in prev_tracks:
                 prev_tracks[track_id] = {
-                    'box': [x1, y1, x2, y2], 
-                    'frame': frame_count, 
-                    'frame_count': 1, 
-                    'has_been_saved': should_save
+                    'last_cx': cx, 'last_cy': cy, 'last_frame': frame_count,
+                    'last_moved_frame': frame_count, 'box': [x1, y1, x2, y2],
+                    'logged_entry': False,
+                    'logged_still2move': False
                 }
+            
+            track_state = prev_tracks[track_id]
+            last_seen_frame = track_state.get('last_frame', frame_count)
+
+            is_reappeared = (frame_count - last_seen_frame) > (skip_frames + 1)
+            is_in_roi = self._is_point_in_roi(cx, cy)
+            is_moving = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
+            is_active_trigger = is_moving or not only_moving
+            
+            should_save = False
+
+            if is_reappeared:
+                if is_active_trigger:
+                    should_save = True
+                track_state['logged_still2move'] = False
+                track_state['last_moved_frame'] = frame_count
+                if is_in_roi and is_active_trigger:
+                    track_state['logged_entry'] = True 
+                else:
+                    track_state['logged_entry'] = False 
+                    
+            elif not is_in_roi:
+                track_state['logged_entry'] = False
+                track_state['logged_still2move'] = False
+                should_save = False
+                
+            else:
+                if is_active_trigger and not track_state.get('logged_entry', False):
+                    should_save = True
+                    track_state['logged_entry'] = True
+                    track_state['logged_still2move'] = False
+                elif is_moving and track_state.get('logged_entry', False):
+                    last_moved = track_state.get('last_moved_frame', frame_count)
+                    stable_frames = frame_count - last_moved
+                    stable_seconds = stable_frames / max(1.0, video_fps) 
+                    
+                    if stable_seconds >= self.MOVEMENT_STABLE_SECONDS and not track_state.get('logged_still2move', False):
+                        should_save = True
+                        track_state['logged_still2move'] = True
+                    else:
+                        should_save = False
+                else:
+                    should_save = False
+
+            track_state['last_cx'] = cx
+            track_state['last_cy'] = cy
+            track_state['last_frame'] = frame_count
+            track_state['box'] = [x1, y1, x2, y2]
+            if is_moving:
+                track_state['last_moved_frame'] = frame_count
 
             preview_annotate_info.append((x1, y1, x2, y2, class_display, float(score), should_save))
             if should_save:
@@ -1540,8 +1556,6 @@ class MainWindow(QMainWindow):
                         self._generated_screenshot_paths.append(os.path.abspath(save_path))
                 except Exception as e:
                     self.log_message(f"[严重错误] 截图入队失败: {e}")
-
-
 
         if self._preview_active:
             try:
@@ -1615,8 +1629,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'progress_timer'): self.progress_timer.stop()
 
         self.save_queue.put(None)
-        
-        # 等待保存线程完成，最多等待 5 秒
+
         if hasattr(self, 'save_thread') and self.save_thread.is_alive():
             self.save_thread.join(timeout=5.0)
 
