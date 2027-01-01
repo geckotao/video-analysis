@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-#更新日期: 2026-12-28
+#更新日期: 2027-01-01
+
 import sys
 import os
 import cv2
@@ -320,6 +321,104 @@ class CropRectDialog(QDialog):
         y2 = int(max(self.start_pt[1], self.end_pt[1]))
         if (x2 - x1) < 100 or (y2 - y1) < 100: return None
         return (x1, y1, x2, y2)
+
+# ================= 更多设置 (set.ini) 修改对话框 =================
+class SettingsDialog(QDialog):
+    """set.ini 参数修改对话框：确认后写入配置文件并立即生效，取消则保持原参数"""
+    def __init__(self, parent: QWidget, current: Dict[str, Any], allow_model_change: bool = True):
+        super().__init__(parent)
+        self.setWindowTitle("更多设置 - 修改 set.ini（保存后立即生效，无需重启）")
+        self.setMinimumWidth(620)
+        self._values: Optional[Dict[str, Any]] = None
+
+        layout = QVBoxLayout(self)
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+
+        # 模型路径单独一行（带浏览按钮）
+        self.model_path_edit = QLineEdit(str(current['model_path']))
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_path_edit)
+        browse_btn = QPushButton("浏览...")
+        browse_btn.clicked.connect(self._browse_model)
+        model_row.addWidget(browse_btn)
+        grid.addWidget(QLabel("模型文件路径:"), 0, 0)
+        grid.addLayout(model_row, 0, 1)
+        model_hint = QLabel("model_path | .pt 模型文件，修改后自动重新加载")
+        model_hint.setStyleSheet("color: gray;")
+        grid.addWidget(model_hint, 0, 2)
+        if not allow_model_change:
+            self.model_path_edit.setEnabled(False)
+            browse_btn.setEnabled(False)
+            model_hint.setText("处理/加载进行中，暂不可修改模型路径")
+
+        self.edits: Dict[str, QLineEdit] = {'model_path': self.model_path_edit}
+        fields = [
+            ('nms_iou_threshold', "NMS IoU 阈值:", "0.0-1.0 | 越小越容易合并重叠检测框"),
+            ('inference_size', "推理尺寸:", "320-1280 | 建议 32 的倍数，越大小目标越准但越慢"),
+            ('batch_size', "批处理大小:", "≥1 | CPU 模式开始处理时强制为 1"),
+            ('movement_relative_threshold', "移动判定相对阈值:", ">0 | 相对目标宽高的比例，如 0.02 = 2%"),
+            ('movement_stable_seconds', "静止冷却时间(秒):", "≥0 | 静止该时长后再次移动才触发新截图"),
+            ('track_iou_threshold', "跟踪 IoU 阈值:", "0.0-1.0 | 相邻帧目标匹配的 IoU 阈值"),
+            ('track_dist_ratio', "跟踪距离容差比例:", ">0 | IoU 匹配失败时的中心点距离容差"),
+        ]
+        for row, (key, label, hint) in enumerate(fields, start=1):
+            edit = QLineEdit(str(current[key]))
+            self.edits[key] = edit
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(edit, row, 1)
+            hint_label = QLabel(hint)
+            hint_label.setStyleSheet("color: gray;")
+            grid.addWidget(hint_label, row, 2)
+        layout.addLayout(grid)
+
+        btn_layout = QHBoxLayout()
+        confirm_btn = QPushButton("确认（保存并生效）")
+        cancel_btn = QPushButton("取消")
+        confirm_btn.clicked.connect(self._on_confirm)
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addStretch(1)
+        btn_layout.addWidget(confirm_btn)
+        btn_layout.addWidget(cancel_btn)
+        layout.addLayout(btn_layout)
+
+    def _browse_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择模型文件", self.model_path_edit.text(),
+                                              "YOLO 模型 (*.pt);;所有文件 (*.*)")
+        if path: self.model_path_edit.setText(path)
+
+    def _on_confirm(self):
+        """校验输入，全部合法才接受；否则提示并停留在对话框"""
+        try:
+            model_path = self.edits['model_path'].text().strip()
+            if not model_path: raise ValueError("模型文件路径不能为空")
+            nms = float(self.edits['nms_iou_threshold'].text())
+            if not 0.0 <= nms <= 1.0: raise ValueError("NMS IoU 阈值必须在 0.0-1.0 之间")
+            imgsz = int(self.edits['inference_size'].text())
+            if not 320 <= imgsz <= 1280: raise ValueError("推理尺寸必须在 320-1280 之间")
+            batch = int(self.edits['batch_size'].text())
+            if batch < 1: raise ValueError("批处理大小必须 ≥1")
+            move_rel = float(self.edits['movement_relative_threshold'].text())
+            if move_rel <= 0: raise ValueError("移动判定相对阈值必须 >0")
+            stable = float(self.edits['movement_stable_seconds'].text())
+            if stable < 0: raise ValueError("静止冷却时间必须 ≥0")
+            track_iou = float(self.edits['track_iou_threshold'].text())
+            if not 0.0 <= track_iou <= 1.0: raise ValueError("跟踪 IoU 阈值必须在 0.0-1.0 之间")
+            dist_ratio = float(self.edits['track_dist_ratio'].text())
+            if dist_ratio <= 0: raise ValueError("跟踪距离容差比例必须 >0")
+        except ValueError as e:
+            QMessageBox.warning(self, "参数错误", f"请检查输入参数：\n{e}")
+            return
+        self._values = {
+            'model_path': model_path, 'nms_iou_threshold': nms, 'inference_size': imgsz,
+            'batch_size': batch, 'movement_relative_threshold': move_rel,
+            'movement_stable_seconds': stable, 'track_iou_threshold': track_iou,
+            'track_dist_ratio': dist_ratio
+        }
+        self.accept()
+
+    def get_values(self) -> Optional[Dict[str, Any]]:
+        return self._values
 
 # ================= 关注区域 (ROI) 多边形选择对话框 =================
 class ROIDialog(QDialog):
@@ -642,7 +741,7 @@ class MainWindow(QMainWindow):
         scroll_content = QWidget()
         grid_layout = QGridLayout(scroll_content)
         self.class_checkboxes = []
-        default_selected = {'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
+        default_selected = {'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
         for i, (idx, name) in enumerate(self.class_names.items()):
             display = COCO_CLASS_MAPPING.get(name, name)
             cb = QCheckBox(display)
@@ -670,10 +769,11 @@ class MainWindow(QMainWindow):
         self.only_moving_var = QCheckBox("只对移动目标截图")
         self.only_moving_var.setChecked(True)
         self.annotate_var = QCheckBox("在截图中标注目标")
+        self.annotate_var.setChecked(True)
         options_layout.addWidget(self.only_moving_var, 2, 0)
         options_layout.addWidget(self.annotate_var, 2, 1)
 
-        # ===== ① 检测区域（矩形裁剪）- 输入端放大 =====
+        # ===== 检测区域（矩形裁剪）- 输入端放大 =====
         crop_layout = QHBoxLayout()
         self.crop_button = QPushButton("设置检测区域")
         self.crop_button.setToolTip("裁剪画面局部送入模型，提升小目标检测率\n"
@@ -683,9 +783,20 @@ class MainWindow(QMainWindow):
         self.crop_label.setStyleSheet("color: gray;")
         crop_layout.addWidget(self.crop_button)
         crop_layout.addWidget(self.crop_label)
+        crop_layout.addStretch(1)
         options_layout.addLayout(crop_layout, 3, 0)
 
-        # ===== ② 关注区域 ROI（多边形）- 输出端过滤 =====
+        # ===== 更多设置（set.ini）- 与下方"开启实时预览"按钮同列对齐 =====
+        settings_layout = QHBoxLayout()
+        self.more_settings_button = QPushButton("更多参数设置")
+        self.more_settings_button.setToolTip("修改 set.ini 高级参数（模型路径、NMS、推理尺寸、批大小、移动/跟踪阈值）\n"
+                                             "确认保存后立即生效，无需重启程序")
+        self.more_settings_button.clicked.connect(self.open_settings_dialog)
+        settings_layout.addWidget(self.more_settings_button)
+        settings_layout.addStretch(1)
+        options_layout.addLayout(settings_layout, 3, 1)
+
+        # ===== 关注区域 ROI（多边形）- 输出端过滤 =====
         roi_layout = QHBoxLayout()
         self.roi_button = QPushButton("选取关注区域")
         self.roi_button.setToolTip("只保留中心点在 ROI 多边形内的检测结果\n"
@@ -695,6 +806,7 @@ class MainWindow(QMainWindow):
         self.roi_label.setStyleSheet("color: gray;")
         roi_layout.addWidget(self.roi_button)
         roi_layout.addWidget(self.roi_label)
+        roi_layout.addStretch(1)
         options_layout.addLayout(roi_layout, 4, 0)
 
         preview_layout = QHBoxLayout()
@@ -704,7 +816,12 @@ class MainWindow(QMainWindow):
         self.preview_status.setStyleSheet("color: gray;")
         preview_layout.addWidget(self.preview_button)
         preview_layout.addWidget(self.preview_status)
+        preview_layout.addStretch(1)
         options_layout.addLayout(preview_layout, 4, 1)
+
+        # 统一按钮宽度，保证两列按钮左右边缘对齐
+        for btn in (self.crop_button, self.roi_button, self.more_settings_button, self.preview_button):
+            btn.setMinimumWidth(120)
 
         options_group.setLayout(options_layout)
         layout.addWidget(options_group)
@@ -920,7 +1037,7 @@ class MainWindow(QMainWindow):
             from ultralytics import YOLO
             device = 'cpu' if self.force_cpu_mode else 'cuda'
             self.model = YOLO(self.MODEL_PATH)
-            self.log_message(f"模型【{os.path.basename(self.MODEL_PATH)}】加载成功 | 运行设备：{device.upper()}")
+            self.log_message(f"模型【{os.path.basename(self.MODEL_PATH)}】加载成功 | 运行环境：{device.upper()}")
             return True
         except Exception as e:
             self.log_message(f"模型加载失败：{e}")
@@ -1048,7 +1165,7 @@ class MainWindow(QMainWindow):
                 try: self.crop_button.clicked.disconnect()
                 except: pass
                 self.crop_button.clicked.connect(self.cancel_crop_rect)
-                self.log_message(f"✅ 已设置检测区域: {rect}，将局部放大送入模型，小目标检测率将提升！")
+                self.log_message(f"已设置检测区域: {rect}，将局部放大送入模型，小目标检测率将提升！")
                 self.log_message(f"   ⚠️ 请确保检测区域内包含完整的待检测目标")
             else:
                 QMessageBox.warning(self, "无效", "检测区域太小（至少 100x100 像素）")
@@ -1065,6 +1182,51 @@ class MainWindow(QMainWindow):
         except: pass
         self.crop_button.clicked.connect(self.select_crop_rect)
         self.log_message("已取消检测区域，恢复全图检测")
+
+    # ===================== 更多设置 (set.ini) 相关方法 =====================
+    def open_settings_dialog(self):
+        """打开 set.ini 参数修改对话框：确认则写入文件并热加载生效，取消则保持原参数"""
+        current = {
+            'model_path': self.MODEL_PATH,
+            'nms_iou_threshold': self.NMS_IOU_THRESHOLD,
+            'inference_size': self.INFERENCE_SIZE,
+            'batch_size': self.BATCH_SIZE,
+            'movement_relative_threshold': self.MOVEMENT_RELATIVE_THRESHOLD,
+            'movement_stable_seconds': self.MOVEMENT_STABLE_SECONDS,
+            'track_iou_threshold': self.TRACK_IOU_THRESHOLD,
+            'track_dist_ratio': self.TRACK_DIST_RATIO,
+        }
+        # 处理/模型加载进行中（开始按钮被禁用）时不允许改模型路径，避免运行中换模型
+        allow_model_change = self.start_button.isEnabled()
+        dialog = SettingsDialog(self, current, allow_model_change=allow_model_change)
+        if not dialog.exec():
+            self.log_message("已取消更多设置，参数保持不变")
+            return
+        values = dialog.get_values()
+        if values is None: return
+
+        old_model_path = self.MODEL_PATH
+        config = configparser.ConfigParser()
+        config_path = get_base_path() / CONFIG_FILE_NAME
+        if config_path.exists():
+            try: config.read(config_path, encoding='utf-8')
+            except Exception: pass
+        if not config.has_section('Settings'): config.add_section('Settings')
+        for key, value in values.items(): config.set('Settings', key, str(value))
+        try:
+            with open(config_path, 'w', encoding='utf-8') as f: config.write(f)
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"无法保存配置文件：\n{e}")
+            return
+
+        # 重新读入运行参数：推理循环每帧/每批实时读取这些属性，立即生效
+        self.load_configuration()
+        self.log_message("set.ini 已保存，参数立即生效（无需重启程序）")
+
+        if self.MODEL_PATH != old_model_path:
+            self._model_loaded = False
+            self.log_message("模型路径已变更，正在重新加载模型...")
+            self.start_model_loading()
 
     # ===================== 关注区域 ROI 相关方法 =====================
     def select_roi(self):
